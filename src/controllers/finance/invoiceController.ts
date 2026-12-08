@@ -5,6 +5,7 @@ import { logAudit } from '../../utils/auditLogger';
 import { withRetry } from '../../utils/retry';
 import crypto from 'crypto';
 import { getItemKey, getGenericKey, consumeFromPools, calculateInwardItemBalances } from '../logistics/inwardController';
+import { doesInvoiceMatchInward, buildInwardInvoiceOrConditions } from '../../utils/inwardInvoiceMatcher';
 
 export const getAllInvoices = async (req: AuthRequest, res: Response) => {
   const user = req.user;
@@ -536,31 +537,20 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
             const inwardItems = JSON.parse(inward.items_json);
 
             // Sum quantities from ALL OTHER invoices (exclude current invoice)
-            const searchIds = [mapped.inwardId];
-            if (inward.inward_no) {
-              searchIds.push(String(inward.inward_no));
-              searchIds.push(`inw_${inward.inward_no}`);
-            }
-            const orConditions: any[] = [{ inward_id: { in: searchIds } }];
-            if (inward.inward_no && !isNaN(parseInt(String(inward.inward_no), 10))) {
-              orConditions.push({ inward_no: parseInt(String(inward.inward_no), 10) });
-            }
-            if (inward.dc_no && inward.customer_id && !isNaN(parseInt(String(inward.customer_id), 10))) {
-              orConditions.push({
-                dc_no: String(inward.dc_no).trim(),
-                customer_id: parseInt(String(inward.customer_id), 10)
-              });
-            }
+            const orConditions = buildInwardInvoiceOrConditions(inward);
             const targetCompanyId = inv.company_id || effectiveCompanyId;
-            const otherInvoices = await prisma.legacyInvoice.findMany({
-              where: {
-                AND: [
-                  { id: { not: inv.id } },
-                  { OR: orConditions },
-                  ...(targetCompanyId ? [{ company_id: String(targetCompanyId) }] : [])
-                ]
-              }
-            });
+            const rawOtherInvoices = orConditions.length > 0
+              ? await prisma.legacyInvoice.findMany({
+                  where: {
+                    AND: [
+                      { id: { not: inv.id } },
+                      { OR: orConditions },
+                      ...(targetCompanyId ? [{ company_id: String(targetCompanyId) }] : [])
+                    ]
+                  }
+                })
+              : [];
+            const otherInvoices = rawOtherInvoices.filter((otherInv: any) => doesInvoiceMatchInward(otherInv, inward));
 
             // Group billed by other invoices with process awareness
             const billedByOthersSpecific = new Map<string, number>();
@@ -915,7 +905,7 @@ export const createInvoice = async (req: AuthRequest, res: Response) => {
         const newInvoice = await (tx as any).legacyInvoice.create({
           data: {
             ...invoiceData,
-            inward_no: actualInwardNo || invNo // Use actual inward no if found, fallback to invoice no for legacy compatibility
+            inward_no: actualInwardNo
           },
           include: { customer: true }
         });
@@ -931,16 +921,7 @@ export const createInvoice = async (req: AuthRequest, res: Response) => {
               searchIds.push(String(entry.inward_no));
               searchIds.push(`inw_${entry.inward_no}`);
             }
-            const invoiceOr: any[] = [{ inward_id: { in: searchIds } }];
-            if (entry.inward_no && !isNaN(parseInt(String(entry.inward_no), 10))) {
-              invoiceOr.push({ inward_no: parseInt(String(entry.inward_no), 10) });
-            }
-            if (entry.dc_no && entry.customer_id && !isNaN(parseInt(String(entry.customer_id), 10))) {
-              invoiceOr.push({
-                dc_no: String(entry.dc_no).trim(),
-                customer_id: parseInt(String(entry.customer_id), 10)
-              });
-            }
+            const invoiceOr = buildInwardInvoiceOrConditions(entry);
             const targetCompanyId = finalCompanyId || entry.company_id;
             const invWhere: any = { OR: invoiceOr };
             if (targetCompanyId) invWhere.company_id = String(targetCompanyId);
@@ -951,7 +932,8 @@ export const createInvoice = async (req: AuthRequest, res: Response) => {
               ]
             };
             if (targetCompanyId) outWhere.company_id = String(targetCompanyId);
-            const allInvoices = await tx.legacyInvoice.findMany({ where: invWhere });
+            const rawAllInvoices = invoiceOr.length > 0 ? await tx.legacyInvoice.findMany({ where: invWhere }) : [];
+            const allInvoices = rawAllInvoices.filter((inv: any) => doesInvoiceMatchInward(inv, entry));
             const allOutwards = await tx.outwardEntry.findMany({ where: outWhere });
 
             const balanceItems = calculateInwardItemBalances(originalItems, allInvoices, allOutwards, []);
@@ -1234,31 +1216,20 @@ try {
         if (inwardForValidation && inwardForValidation.items_json) {
           const inwardItemsForValidation = JSON.parse(inwardForValidation.items_json);
           // Get billed qty from all OTHER invoices (exclude current being updated)
-          const searchIds = [String(effectiveInwardIdForValidation)];
-          if (inwardForValidation.inward_no) {
-            searchIds.push(String(inwardForValidation.inward_no));
-            searchIds.push(`inw_${inwardForValidation.inward_no}`);
-          }
-          const orConds: any[] = [{ inward_id: { in: searchIds } }];
-          if (inwardForValidation.inward_no && !isNaN(parseInt(String(inwardForValidation.inward_no), 10))) {
-            orConds.push({ inward_no: parseInt(String(inwardForValidation.inward_no), 10) });
-          }
-          if (inwardForValidation.dc_no && inwardForValidation.customer_id && !isNaN(parseInt(String(inwardForValidation.customer_id), 10))) {
-            orConds.push({
-              dc_no: String(inwardForValidation.dc_no).trim(),
-              customer_id: parseInt(String(inwardForValidation.customer_id), 10)
-            });
-          }
+          const orConds = buildInwardInvoiceOrConditions(inwardForValidation);
           const targetCompanyId = (company_id || companyId || req.user?.company_id || inwardForValidation.company_id);
-          const otherInvsForValidation = await tx.legacyInvoice.findMany({
-            where: {
-              AND: [
-                { id: { not: invoiceIdNum } },
-                { OR: orConds },
-                ...(targetCompanyId ? [{ company_id: String(targetCompanyId) }] : [])
-              ]
-            }
-          });
+          const rawOtherInvs = orConds.length > 0
+            ? await tx.legacyInvoice.findMany({
+                where: {
+                  AND: [
+                    { id: { not: invoiceIdNum } },
+                    { OR: orConds },
+                    ...(targetCompanyId ? [{ company_id: String(targetCompanyId) }] : [])
+                  ]
+                }
+              })
+            : [];
+          const otherInvsForValidation = rawOtherInvs.filter((oi: any) => doesInvoiceMatchInward(oi, inwardForValidation));
           const billedByOthersSpecific = new Map<string, number>();
           const billedByOthersGeneric = new Map<string, number>();
           otherInvsForValidation.forEach((oi: any) => {
@@ -1359,26 +1330,40 @@ try {
       // Smart Status Update for Inward if linked
       const effectiveInwardId = inwardId !== undefined ? inwardId : updatedInvoice.inward_id;
       // DUAL-COMPLETION STATUS UPDATE
-      const inwardIdStr = String(effectiveInwardId);
-      const targetCompanyId = (company_id || companyId || req.user?.company_id || updatedInvoice.company_id);
-      const invWhere: any = { inward_id: inwardIdStr };
-      if (targetCompanyId) invWhere.company_id = String(targetCompanyId);
-      const outWhere: any = { inward_id: inwardIdStr };
-      if (targetCompanyId) outWhere.company_id = String(targetCompanyId);
-      const allInvoices = await tx.legacyInvoice.findMany({ where: invWhere });
-      const allOutwards = await tx.outwardEntry.findMany({ where: outWhere });
+      if (effectiveInwardId) {
+        const inwardIdStr = String(effectiveInwardId);
+        const entry = await tx.inwardEntry.findUnique({ where: { id: inwardIdStr } });
+        if (entry) {
+          const targetCompanyId = (company_id || companyId || req.user?.company_id || entry.company_id || updatedInvoice.company_id);
+          const searchIds = [inwardIdStr];
+          if (entry.inward_no) {
+            searchIds.push(String(entry.inward_no));
+            searchIds.push(`inw_${entry.inward_no}`);
+          }
+          const invoiceOr = buildInwardInvoiceOrConditions(entry);
+          const invWhere: any = { OR: invoiceOr };
+          if (targetCompanyId) invWhere.company_id = String(targetCompanyId);
+          const outWhere: any = {
+            OR: [
+              { inward_id: { in: searchIds } },
+              { inward_no: { in: searchIds } }
+            ]
+          };
+          if (targetCompanyId) outWhere.company_id = String(targetCompanyId);
+          const rawAllInvoices = invoiceOr.length > 0 ? await tx.legacyInvoice.findMany({ where: invWhere }) : [];
+          const allInvoices = rawAllInvoices.filter((inv: any) => doesInvoiceMatchInward(inv, entry));
+          const allOutwards = await tx.outwardEntry.findMany({ where: outWhere });
 
-      const entry = await tx.inwardEntry.findUnique({ where: { id: inwardIdStr } });
-      if (entry) {
-        const originalItems = JSON.parse(entry.items_json || '[]');
-        const balanceItems = calculateInwardItemBalances(originalItems, allInvoices, allOutwards, []);
-        const allBilled = balanceItems.every((it: any) => (it.billingBalance || 0) <= 0.5);
-        const allDispatched = balanceItems.every((it: any) => (it.dispatchBalance || 0) <= 0.5);
+          const originalItems = JSON.parse(entry.items_json || '[]');
+          const balanceItems = calculateInwardItemBalances(originalItems, allInvoices, allOutwards, []);
+          const allBilled = balanceItems.every((it: any) => (it.billingBalance || 0) <= 0.5);
+          const allDispatched = balanceItems.every((it: any) => (it.dispatchBalance || 0) <= 0.5);
 
-        await tx.inwardEntry.update({
-          where: { id: inwardIdStr },
-          data: { status: (allBilled && allDispatched) ? 'completed' : 'pending' }
-        });
+          await tx.inwardEntry.update({
+            where: { id: inwardIdStr },
+            data: { status: (allBilled && allDispatched) ? 'completed' : 'pending' }
+          });
+        }
       }
 
       // --- UPDATE LEDGER ENTRIES FOR INVOICE ---

@@ -3,6 +3,7 @@ import prisma from '../../config/prisma';
 import { AuthRequest } from '../../middleware/authMiddleware';
 import crypto from 'crypto';
 import { generateNextSequence } from '../../utils/sequenceGenerator';
+import { doesInvoiceMatchInward, buildInwardInvoiceOrConditions } from '../../utils/inwardInvoiceMatcher';
 
 export const getItemKey = (desc: any, proc: any) => {
   const d = String(desc || '').toLowerCase().trim();
@@ -390,21 +391,32 @@ export const getInwardEntries = async (req: AuthRequest, res: Response) => {
     const allSearchIds = Array.from(new Set([...inwardIds, ...inwardNos, ...inwardFormattedIds]));
     const numericInwNos = inwardNos.map(n => parseInt(n)).filter(n => !isNaN(n));
 
-    // Also match by dc_no + customer_id for legacy invoices where inward_no was corrupted/missing
+    // Also match by dc_no + customer_id for legacy invoices where inward_id was missing
     const dcCustomerConditions = entries
-      .filter(e => e.dc_no && e.customer_id)
+      .filter(e => String(e.party_type || '').toLowerCase() !== 'vendor' && e.dc_no && e.customer_id)
       .map(e => ({
         dc_no: String(e.dc_no).trim(),
         customer_id: parseInt(String(e.customer_id), 10)
       }))
       .filter(c => c.dc_no && !isNaN(c.customer_id));
 
+    const legacyUnlinkedFilter = { OR: [{ inward_id: null }, { inward_id: '' }] };
     const invoiceQueryOR: any[] = [
-      { inward_id: { in: allSearchIds } },
-      { inward_no: { in: numericInwNos } }
+      { inward_id: { in: allSearchIds } }
     ];
+    if (numericInwNos.length > 0) {
+      invoiceQueryOR.push({
+        inward_no: { in: numericInwNos },
+        ...legacyUnlinkedFilter
+      });
+    }
     if (dcCustomerConditions.length > 0) {
-      invoiceQueryOR.push(...dcCustomerConditions);
+      invoiceQueryOR.push({
+        AND: [
+          { OR: dcCustomerConditions },
+          legacyUnlinkedFilter
+        ]
+      });
     }
 
     const invoiceWhere: any = {
@@ -451,28 +463,7 @@ export const getInwardEntries = async (req: AuthRequest, res: Response) => {
       const items = JSON.parse(e.items_json || '[]');
       const partyId = String(e.customer_id || e.vendor_id || '');
       
-      const entryId = String(e.id || '').toLowerCase().trim();
-      const entryNo = String(e.inward_no || '').toLowerCase().trim();
-      const invoicedForThisEntry = invoices.filter((inv: any) => {
-        if (inv.inward_id) {
-          const invInwId = String(inv.inward_id).toLowerCase().trim();
-          if (invInwId === entryId || invInwId === entryNo || invInwId === `inw_${entryNo}`) {
-            return true;
-          }
-        }
-        if (inv.inward_no && entryNo && String(inv.inward_no) === entryNo) {
-          if (!inv.customer_id || !e.customer_id || String(inv.customer_id) === String(e.customer_id)) {
-            return true;
-          }
-        }
-        // Match by DC No and Customer ID for invoices where inward_no was not set to inward ID
-        if (e.dc_no && inv.dc_no && String(e.dc_no).trim().toLowerCase() === String(inv.dc_no).trim().toLowerCase()) {
-          if (e.customer_id && inv.customer_id && String(e.customer_id) === String(inv.customer_id)) {
-            return true;
-          }
-        }
-        return false;
-      });
+      const invoicedForThisEntry = invoices.filter((inv: any) => doesInvoiceMatchInward(inv, e));
       const outwardsForThisEntry = outwardGroups.get(String(e.id)) || [];
 
       const relatedVendorInwards = allReturnedInwards.filter((ei: any) => 
@@ -694,11 +685,13 @@ export const getPendingInwardsByCustomer = async (req: AuthRequest, res: Respons
 
     const numCustId = parseInt(customerId, 10);
     const invoiceQueryConditions: any[] = [
-      { inward_id: { in: allSearchIds } },
-      { inward_no: { in: numericInwNos } }
+      { inward_id: { in: allSearchIds } }
     ];
     if (!isNaN(numCustId)) {
-      invoiceQueryConditions.push({ customer_id: numCustId });
+      invoiceQueryConditions.push({
+        customer_id: numCustId,
+        OR: [{ inward_id: null }, { inward_id: '' }]
+      });
     }
 
     const relInvWhere: any = {
@@ -746,28 +739,7 @@ export const getPendingInwardsByCustomer = async (req: AuthRequest, res: Respons
       const originalItems = JSON.parse(entry.items_json || '[]');
       const partyId = String(entry.customer_id || entry.vendor_id || '');
       
-      const entryId = String(entry.id || '').toLowerCase().trim();
-      const entryNo = String(entry.inward_no || '').toLowerCase().trim();
-      const invoicedForThisEntry = relatedInvoices.filter((inv: any) => {
-        if (inv.inward_id) {
-          const invInwId = String(inv.inward_id).toLowerCase().trim();
-          if (invInwId === entryId || invInwId === entryNo || invInwId === `inw_${entryNo}`) {
-            return true;
-          }
-        }
-        if (inv.inward_no && entryNo && String(inv.inward_no) === entryNo) {
-          if (!inv.customer_id || !entry.customer_id || String(inv.customer_id) === String(entry.customer_id)) {
-            return true;
-          }
-        }
-        // Match by DC No and Customer ID for invoices where inward_no was not set to inward ID
-        if (entry.dc_no && inv.dc_no && String(entry.dc_no).trim().toLowerCase() === String(inv.dc_no).trim().toLowerCase()) {
-          if (entry.customer_id && inv.customer_id && String(entry.customer_id) === String(inv.customer_id)) {
-            return true;
-          }
-        }
-        return false;
-      });
+      const invoicedForThisEntry = relatedInvoices.filter((inv: any) => doesInvoiceMatchInward(inv, entry));
       const outwardsForThisEntry = outwardGroups.get(String(entry.id)) || [];
 
       const vendorInwardsForThisCustomer = allReturnedInwards.filter(i => 
@@ -845,28 +817,10 @@ export const getInwardById = async (req: AuthRequest, res: Response) => {
     // Parse items
     const items = JSON.parse(entry.items_json || '[]');
 
-    const entryId = String(entry.id || '').toLowerCase().trim();
     const entryNo = String(entry.inward_no || '').toLowerCase().trim();
 
     // Calculate balances
-    const invoiceConditions: any[] = [{ inward_id: String(entry.id) }];
-    if (entryNo) {
-      invoiceConditions.push({ inward_id: entryNo });
-      invoiceConditions.push({ inward_id: `inw_${entryNo}` });
-      const numNo = parseInt(entryNo, 10);
-      if (!isNaN(numNo)) {
-        invoiceConditions.push({ inward_no: numNo });
-      }
-    }
-    if (entry.dc_no && entry.customer_id) {
-      const numCust = parseInt(String(entry.customer_id), 10);
-      if (!isNaN(numCust)) {
-        invoiceConditions.push({
-          dc_no: String(entry.dc_no).trim(),
-          customer_id: numCust
-        });
-      }
-    }
+    const invoiceConditions = buildInwardInvoiceOrConditions(entry);
 
     const outwardConditions: any[] = [{ inward_id: String(entry.id) }];
     if (entryNo) {
@@ -903,25 +857,7 @@ export const getInwardById = async (req: AuthRequest, res: Response) => {
       })
     ]);
 
-    const matchingInvoices = invoices.filter((inv: any) => {
-      if (inv.inward_id) {
-        const invInwId = String(inv.inward_id).toLowerCase().trim();
-        if (invInwId === entryId || invInwId === entryNo || invInwId === `inw_${entryNo}`) {
-          return true;
-        }
-      }
-      if (inv.inward_no && entryNo && String(inv.inward_no) === entryNo) {
-        if (!inv.customer_id || !entry.customer_id || String(inv.customer_id) === String(entry.customer_id)) {
-          return true;
-        }
-      }
-      if (entry.dc_no && inv.dc_no && String(entry.dc_no).trim().toLowerCase() === String(inv.dc_no).trim().toLowerCase()) {
-        if (entry.customer_id && inv.customer_id && String(entry.customer_id) === String(inv.customer_id)) {
-          return true;
-        }
-      }
-      return false;
-    });
+    const matchingInvoices = invoices.filter((inv: any) => doesInvoiceMatchInward(inv, entry));
 
     const relatedVendorInwards = allReturnedInwards.filter((ei: any) => 
       ei.party_type === 'vendor' && outwards.some((ow: any) => String(ow.id) === String(ei.outward_id))
